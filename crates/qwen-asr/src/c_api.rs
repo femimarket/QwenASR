@@ -295,3 +295,63 @@ pub unsafe extern "C" fn qwen_asr_stream_set_max_new_tokens(engine: *mut QwenAsr
         (*engine).ctx.stream_max_new_tokens = tokens;
     }
 }
+
+/// Forced-align reference text against PCM (f32, 16kHz, mono).
+/// Returns a heap-allocated JSON C string of the form
+/// `[{"text":"...","start_ms":N,"end_ms":N},...]`, or null on failure.
+/// Caller must free with `qwen_asr_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn qwen_asr_align_pcm(
+    engine: *mut QwenAsrEngine,
+    samples: *const f32,
+    n_samples: i32,
+    text: *const c_char,
+    language: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() || samples.is_null() || n_samples <= 0 || text.is_null() || language.is_null() {
+        return std::ptr::null_mut();
+    }
+    let eng = &mut *engine;
+    let pcm = std::slice::from_raw_parts(samples, n_samples as usize);
+    let text_str = match CStr::from_ptr(text).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let lang_str = match CStr::from_ptr(language).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let results = match crate::align::forced_align(&mut eng.ctx, pcm, text_str, lang_str) {
+        Some(v) => v,
+        None => return std::ptr::null_mut(),
+    };
+
+    // Hand-roll JSON so we don't pull serde into the FFI crate.
+    let mut json = String::with_capacity(results.len() * 48);
+    json.push('[');
+    for (i, r) in results.iter().enumerate() {
+        if i > 0 { json.push(','); }
+        json.push_str("{\"text\":\"");
+        for ch in r.text.chars() {
+            match ch {
+                '"'  => json.push_str("\\\""),
+                '\\' => json.push_str("\\\\"),
+                '\n' => json.push_str("\\n"),
+                '\r' => json.push_str("\\r"),
+                '\t' => json.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    json.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => json.push(c),
+            }
+        }
+        json.push_str(&format!("\",\"start_ms\":{},\"end_ms\":{}}}", r.start_ms, r.end_ms));
+    }
+    json.push(']');
+
+    match CString::new(json) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
